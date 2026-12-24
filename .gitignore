@@ -9,6 +9,15 @@
 .idea/
 .vscode/
 
+# Secrets / local credentials (defense in depth)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+
 # WorkBuddy workspace data (memory logs, canvas caches)
 .workbuddy/
 *.miora
