@@ -1,0 +1,13 @@
+# Build output
+/target
+/dist
+
+# Local editor/OS files
+.DS_Store
+*.rntmp.*
+.idea/
+.vscode/
+
+# WorkBuddy workspace data (memory logs, canvas caches)
+.workbuddy/
+*.miora

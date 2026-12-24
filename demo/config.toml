@@ -1,0 +1,34 @@
+# RustNotepad 示例配置
+# 修改后保存（⌘S），再重新打开即可生效。
+
+[editor]
+theme = "ocean"              # ocean | paper | solarized-dark | solarized-light
+font_size = 14.0
+word_wrap = false
+tab_width = 4
+trim_trailing_whitespace = false
+
+[files]
+auto_save = true
+auto_save_interval_ms = 30_000
+encoding = "utf-8"
+line_ending = "lf"
+
+[search]
+match_case = false
+whole_word = true
+use_regex = false
+
+[window]
+sidebar_width = 252
+restore_session = true
+show_breadcrumb = true
+
+# 文件类型关联示例
+[[associations]]
+pattern = "*.rs"
+language = "rust"
+
+[[associations]]
+pattern = "*.toml"
+language = "toml"
