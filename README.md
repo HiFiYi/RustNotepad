@@ -69,6 +69,18 @@ RustNotepad 不是对 Notepad++ 源码的逐行翻译，而是一次从零开始
 
 ## 快速开始
 
+### 下载预编译版本
+
+前往 [Releases](https://github.com/HiFiYi/RustNotepad/releases) 下载对应平台的产物（由 GitHub Actions 在真实系统上构建并运行全部测试）：
+
+| 平台 | 文件 | 说明 |
+| --- | --- | --- |
+| macOS（Apple Silicon / Intel） | `RustNotepad-0.1.0-macOS-arm64.dmg` / `-x64.dmg`（以及 `.app.zip`） | 拖入「应用程序」即可 |
+| Windows x64 | `RustNotepad-0.1.0-Windows-x64.zip` | 解压后双击 `RustNotepad.exe`，免安装 |
+| Linux x64 | `RustNotepad-0.1.0-Linux-x64.tar.gz` | 解压后运行 `./RustNotepad`，需要 X11 或 Wayland 桌面及 OpenGL |
+
+> 应用为本地原生程序，不需要安装 Rust、Python 或任何运行时。macOS 产物为 ad-hoc 签名，首次打开若被 Gatekeeper 拦截，可右键「打开」或在终端执行 `xattr -dr com.apple.quarantine /Applications/RustNotepad.app`。
+
 ### 直接使用 macOS 应用
 ```bash
 open dist/RustNotepad.app
@@ -105,6 +117,8 @@ rustnotepad [选项] [文件或文件夹...]
 ### 测试
 ```bash
 cargo test
+# 打 tag 会自动构建 macOS / Windows / Linux 产物并发布到 GitHub Release
+git tag v0.1.0 && git push origin v0.1.0
 ```
 包含 17 项测试：编码 / 行尾往返、Unicode 字符与字节偏移、语言识别、查找替换（字面量、正则、捕获组、撤销）、行操作、注释切换、转到行、未保存关闭 / 退出流程、工作区文件树、示例项目、会话恢复、主题 / 缩放 / 语言命令等。测试直接驱动真实的 `App` 状态机（无需窗口环境）。
 
