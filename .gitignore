@@ -1,6 +1,7 @@
 # Build output
 /target
 /dist
+/.cargo
 
 # Local editor/OS files
 .DS_Store
