@@ -75,9 +75,9 @@ RustNotepad 不是对 Notepad++ 源码的逐行翻译，而是一次从零开始
 
 | 平台 | 文件 | 说明 | 构建方式 |
 | --- | --- | --- | --- |
-| macOS（Apple Silicon） | `RustNotepad-0.1.0-macOS-arm64.dmg` / `.app.zip` | 拖入「应用程序」即可 | 在 macOS 上通过 `scripts/bundle_macos.sh` 构建 |
-| Windows x64 | `RustNotepad-0.1.0-Windows-x64.zip` | 解压后双击 `RustNotepad.exe`，免安装 | GitHub Actions（windows-latest）构建并运行全部测试 |
-| Linux x64 | `RustNotepad-0.1.0-Linux-x64.tar.gz` | 解压后运行 `./RustNotepad`，需要 X11 或 Wayland 桌面及 OpenGL | GitHub Actions（ubuntu-latest）构建并运行全部测试 |
+| macOS（Apple Silicon） | `RustNotepad-0.1.1-macOS-arm64.dmg` / `.app.zip` | 拖入「应用程序」即可 | 在 macOS 上通过 `scripts/bundle_macos.sh` 构建 |
+| Windows x64 | `RustNotepad-0.1.1-Windows-x64.zip` | 解压后双击 `RustNotepad.exe`，免安装（GUI 子系统，不弹黑色控制台窗口） | GitHub Actions（windows-latest）构建并运行全部测试 |
+| Linux x64 | `RustNotepad-0.1.1-Linux-x64.tar.gz` | 解压后运行 `./RustNotepad`，需要 X11 或 Wayland 桌面及 OpenGL | GitHub Actions（ubuntu-latest）构建并运行全部测试 |
 
 > 应用为本地原生程序，不需要安装 Rust、Python 或任何运行时。macOS 产物为 ad-hoc 签名，首次打开若被 Gatekeeper 拦截，可右键「打开」或在终端执行 `xattr -dr com.apple.quarantine /Applications/RustNotepad.app`。
 
@@ -85,7 +85,7 @@ RustNotepad 不是对 Notepad++ 源码的逐行翻译，而是一次从零开始
 ```bash
 open dist/RustNotepad.app
 # 或者挂载 DMG 后把 RustNotepad 拖进「应用程序」
-open dist/RustNotepad-0.1.0-macOS.dmg
+open dist/RustNotepad-0.1.1-macOS.dmg
 ```
 应用为 ad-hoc 签名；把文件路径作为参数也可以直接打开（等价于在 Finder 中用「打开方式」）：
 ```bash
@@ -118,7 +118,7 @@ rustnotepad [选项] [文件或文件夹...]
 ```bash
 cargo test
 # 打 tag 会自动构建 Windows / Linux 产物，连同 release-assets 分支中的 macOS 产物发布到 GitHub Release
-git tag v0.1.0 && git push origin v0.1.0
+git tag v0.1.1 && git push origin v0.1.1
 ```
 包含 17 项测试：编码 / 行尾往返、Unicode 字符与字节偏移、语言识别、查找替换（字面量、正则、捕获组、撤销）、行操作、注释切换、转到行、未保存关闭 / 退出流程、工作区文件树、示例项目、会话恢复、主题 / 缩放 / 语言命令等。测试直接驱动真实的 `App` 状态机（无需窗口环境）。
 

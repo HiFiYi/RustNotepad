@@ -5,7 +5,11 @@ set -eu
 cd "$(dirname "$0")/.."
 
 APP_NAME="RustNotepad"
-VERSION="0.1.0"
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+if [ -z "$VERSION" ]; then
+  echo "Could not read the package version from Cargo.toml" >&2
+  exit 1
+fi
 DIST="dist"
 APP="$DIST/$APP_NAME.app"
 BIN="target/release/rustnotepad"

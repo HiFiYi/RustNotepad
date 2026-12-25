@@ -1,5 +1,9 @@
 //! RustNotepad — a modern Notepad++ rewritten in Rust.
 
+// Release builds on Windows must use the GUI subsystem, otherwise launching
+// RustNotepad.exe opens an empty black console window behind the editor.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod document;
 mod encoding;
