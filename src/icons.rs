@@ -18,6 +18,7 @@ pub enum Icon {
     Redo,
     Search,
     Replace,
+    FindInFiles,
     Sidebar,
     Wrap,
     Theme,
@@ -128,6 +129,12 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, widt
         Icon::Search => {
             pen.circle(7.0, 7.0, 4.2);
             pen.line(10.1, 10.1, 13.5, 13.5);
+        }
+        Icon::FindInFiles => {
+            pen.poly(&[(1.8, 4.4), (5.8, 4.4), (7.2, 5.9), (12.2, 5.9), (12.2, 7.4)], false);
+            pen.poly(&[(1.8, 4.4), (1.8, 13.2), (8.7, 13.2)], false);
+            pen.circle(10.5, 9.4, 2.5);
+            pen.line(12.25, 11.2, 14.1, 13.05);
         }
         Icon::Replace => {
             pen.line(2.8, 5.2, 12.9, 5.2);

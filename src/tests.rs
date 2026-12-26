@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 
-use crate::app::{cursor_info, App, Cmd, Modal, StartupOptions};
+use crate::app::{cursor_info, App, Cmd, Modal, StartupOptions, Workspace};
 use crate::document::{byte_at_char, char_at_line_col, line_char_range, PendingSelection};
 use crate::encoding::{Encoding, LineEnding};
 
@@ -332,5 +332,170 @@ fn zoom_theme_language_commands() {
     app.execute(Cmd::ToggleWordWrap, &ctx);
     assert!(app.settings.word_wrap);
     let _ = PendingSelection::caret(0, false, false);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+
+#[test]
+fn find_scope_preserve_case_history_and_persistence() {
+    let (mut app, ctx, root, _paths) = app_with_files("findplus", &[("f.txt", "foo Foo\nfoobar foo\nfoo\n")]);
+    let mut f = std::mem::take(&mut app.find);
+    f.open = true;
+    f.replace_mode = true;
+    f.query = "foo".into();
+    f.replacement = "bar".into();
+    f.preserve_case = true;
+    f.whole_word = true;
+
+    // Preserve case: all-lower -> lower, title -> title.
+    app.replace_all_with(&ctx, &mut f);
+    assert_eq!(app.docs[0].text, "bar Bar\nfoobar bar\nbar\n");
+    app.perform_undo_redo(&ctx, false);
+    assert_eq!(app.docs[0].text, "foo Foo\nfoobar foo\nfoo\n");
+
+    // Scope = the whole second line ("foobar foo", chars 8..18).
+    let text = app.docs[0].text.clone();
+    let s = crate::document::char_at_line_col(&text, 2, 1);
+    let e = crate::document::char_at_line_col(&text, 2, 11);
+    assert_eq!((s, e), (8, 18));
+    app.docs[0].cursor = cursor_info(&text, e, s);
+    f.preserve_case = false;
+    f.whole_word = false;
+    f.replacement = "x".into();
+    f.in_selection = false;
+    f.scope = None;
+    f.dirty = true;
+    f.current = None;
+    f.auto_jump = false;
+    app.toggle_find_scope(&mut f);
+    assert!(f.in_selection);
+    assert_eq!(f.scope, Some((s, e)));
+    app.sync_find_local(&ctx, &mut f);
+    assert_eq!(f.matches, vec![(8, 11), (15, 18)]);
+
+    // Replace all only inside the selection, and keep the scope aligned afterwards.
+    app.replace_all_with(&ctx, &mut f);
+    assert_eq!(app.docs[0].text, "foo Foo\nxbar x\nfoo\n");
+    let (scope_start, scope_end) = f.scope.unwrap();
+    assert!(f.in_selection);
+    assert_eq!((scope_start, scope_end), (8, 14));
+    assert_eq!(&app.docs[0].text[8..14], "xbar x");
+    assert!(f.matches.is_empty());
+
+    // Toggling scope off restores whole-document searching.
+    app.toggle_find_scope(&mut f);
+    assert!(!f.in_selection);
+    assert_eq!(f.scope, None);
+
+    // Escape mode + whole word / regex interplay is handled by FindState; history is committed.
+    assert_eq!(f.history.first().map(String::as_str), Some("foo"));
+    app.find = f;
+    app.persist_all();
+
+    let ctx2 = egui::Context::default();
+    let opts = StartupOptions { config_dir: Some(app.cfg_dir.clone()), no_restore: true, ..Default::default() };
+    let restored = App::new_with_ctx(&ctx2, opts);
+    assert_eq!(restored.find.history.first().map(String::as_str), Some("foo"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn goto_supports_columns_percent_and_relative_offsets() {
+    let (mut app, ctx, root, _paths) = app_with_files("gotoplus", &[("g.txt", "one\n  two\nthree four\nfive\n")]);
+    app.execute(Cmd::GoToLine, &ctx);
+    assert!(matches!(app.modal, Modal::GoToLine { .. }));
+
+    app.submit_goto("3:7");
+    assert_eq!(app.modal, Modal::None);
+    let text = app.docs[0].text.clone();
+    let expected = char_at_line_col(&text, 3, 7);
+    let sel = app.docs[0].pending_selection.unwrap();
+    assert_eq!((sel.primary, sel.secondary), (expected, expected));
+    assert_eq!((app.docs[0].cursor.line, app.docs[0].cursor.col), (3, 7));
+
+    // 50% of 5 logical lines (4 newlines + trailing empty line) -> line 3.
+    app.execute(Cmd::GoToLine, &ctx);
+    app.submit_goto("50%");
+    let range = line_char_range(&text, 2);
+    assert_eq!(app.docs[0].pending_selection.unwrap().primary, range.start);
+
+    // Relative offset from the current (line 3) with an explicit column.
+    app.execute(Cmd::GoToLine, &ctx);
+    app.submit_goto("+1:3");
+    let line4_start = line_char_range(&text, 3).start;
+    assert_eq!(app.docs[0].pending_selection.unwrap().primary, line4_start + 2);
+    assert_eq!(app.docs[0].cursor.line, 4);
+
+    // Column-only on the current line, then clamping relative move.
+    app.execute(Cmd::GoToLine, &ctx);
+    app.submit_goto(":2");
+    assert_eq!(app.docs[0].pending_selection.unwrap().primary, line4_start + 1);
+    app.execute(Cmd::GoToLine, &ctx);
+    app.submit_goto("-99");
+    assert_eq!(app.docs[0].pending_selection.unwrap().primary, 0);
+
+    // Invalid forms keep the modal open with a helpful error.
+    app.execute(Cmd::GoToLine, &ctx);
+    app.submit_goto("0:2");
+    assert!(matches!(app.modal, Modal::GoToLine { error: Some(_), .. }));
+    app.submit_goto("150%");
+    assert!(matches!(app.modal, Modal::GoToLine { error: Some(_), .. }));
+    app.modal = Modal::None;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn find_in_files_runs_in_background_and_jumps_to_match() {
+    let (mut app, ctx, root, paths) = app_with_files(
+        "fifapp",
+        &[("a.rs", "fn main() {\n    let needle = 1;\n}\n"), ("b.md", "needle and NEEDLE\n")],
+    );
+    let work = paths[0].parent().unwrap().to_path_buf();
+    app.workspace = Workspace::open(work.clone(), &[]);
+    app.execute(Cmd::FindInFiles, &ctx);
+    assert!(matches!(app.modal, Modal::FindInFiles));
+    assert_eq!(app.find_in_files.folder.as_deref(), Some(work.as_path()));
+
+    app.find_in_files.query = "needle".into();
+    app.find_in_files.match_case = true;
+    assert!(app.find_in_files.start(&ctx));
+    for _ in 0..400 {
+        app.find_in_files.poll();
+        if !app.find_in_files.running {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!app.find_in_files.running);
+    assert!(app.find_in_files.error.is_none());
+    assert_eq!(app.find_in_files.files_matched, 2);
+    assert_eq!(app.find_in_files.results.len(), 2);
+
+    let m = app.find_in_files.results.iter().find(|m| m.path.ends_with("b.md")).unwrap().clone();
+    assert_eq!((m.line, m.col, m.len), (1, 0, 6));
+    app.open_find_in_files_result(&ctx, &m.path, m.line, m.col, m.len);
+    assert_eq!(app.modal, Modal::None);
+    assert_eq!(app.active_doc().unwrap().title, "b.md");
+    let sel = app.active_doc().unwrap().pending_selection.unwrap();
+    let text = app.active_doc().unwrap().text.clone();
+    assert_eq!(&text[byte_at_char(&text, sel.secondary)..byte_at_char(&text, sel.primary)], "needle");
+    assert_eq!(app.docs[app.active.unwrap()].cursor.line, 1);
+
+    // Invalid regex in Find in Files reports an error instead of panicking.
+    app.execute(Cmd::FindInFiles, &ctx);
+    let st = &mut app.find_in_files;
+    st.folder = Some(work);
+    st.query = "(".into();
+    st.use_regex = true;
+    assert!(st.start(&ctx));
+    for _ in 0..400 {
+        app.find_in_files.poll();
+        if !app.find_in_files.running {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(app.find_in_files.error.is_some());
+    app.modal = Modal::None;
     let _ = std::fs::remove_dir_all(&root);
 }

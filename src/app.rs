@@ -11,9 +11,11 @@ use eframe::egui::text_edit::TextEditState;
 
 use crate::document::*;
 use crate::encoding::{Encoding, LineEnding};
-use crate::find::FindState;
+use crate::find::{FindState, StepOutcome};
+use crate::goto;
 use crate::highlight::SyntaxEngine;
 use crate::language::{self, Language};
+use crate::search::FindInFilesState;
 use crate::settings::{data_dir, Settings, Session, SessionTab};
 use crate::theme::{self, ThemeId};
 
@@ -87,6 +89,7 @@ pub enum Modal {
     None,
     ConfirmClose { exit: bool, doc_ids: Vec<u64> },
     GoToLine { input: String, error: Option<String>, focus: bool },
+    FindInFiles,
     About,
     Shortcuts,
 }
@@ -123,6 +126,7 @@ pub enum Cmd {
     FindNext,
     FindPrev,
     CloseFind,
+    FindInFiles,
     GoToLine,
     ToggleSidebar,
     ToggleToolbar,
@@ -167,6 +171,7 @@ pub enum ShotMode {
     End,
     StatusEncoding,
     New,
+    FindFiles,
 }
 
 impl ShotMode {
@@ -197,6 +202,7 @@ impl ShotMode {
             "end" => ShotMode::End,
             "status-encoding" => ShotMode::StatusEncoding,
             "new" => ShotMode::New,
+            "find-files" => ShotMode::FindFiles,
             _ => return None,
         })
     }
@@ -444,6 +450,7 @@ pub struct App {
     pub(crate) workspace: Workspace,
     pub(crate) sidebar_tab: SidebarTab,
     pub(crate) find: FindState,
+    pub(crate) find_in_files: FindInFilesState,
     pub(crate) open_menu: Option<OpenMenu>,
     pub(crate) modal: Modal,
     pub(crate) toasts: Vec<Toast>,
@@ -481,6 +488,7 @@ impl App {
         let sidebar_tab = if settings.sidebar_tab == "open" { SidebarTab::OpenDocs } else { SidebarTab::Explorer };
         let engine = SyntaxEngine::new();
         let now = 0.0;
+        let find_history = settings.find_history.clone();
 
         let mut app = App {
             cfg_dir,
@@ -493,7 +501,8 @@ impl App {
             next_untitled: 1,
             workspace: Workspace::default(),
             sidebar_tab,
-            find: FindState::default(),
+            find: FindState { history: find_history, ..Default::default() },
+            find_in_files: FindInFilesState::default(),
             open_menu: None,
             modal: Modal::None,
             toasts: Vec::new(),
@@ -1076,6 +1085,14 @@ impl App {
     // -------------------------------------------------------------------- find
 
     pub(crate) fn open_find(&mut self, replace: bool) {
+        self.open_menu = None;
+        if self.find.open {
+            // Already open: switching between Find and Replace keeps the query,
+            // options and selection scope, and simply focuses the query field.
+            self.find.replace_mode = replace;
+            self.find.focus_query = true;
+            return;
+        }
         let selected = self.active_doc().and_then(|doc| {
             if doc.cursor.has_selection() {
                 let range = doc.cursor.byte_range(&doc.text);
@@ -1084,7 +1101,6 @@ impl App {
                 None
             }
         });
-        self.open_menu = None;
         self.find.open(replace, selected.as_deref());
         if !self.find.query.is_empty() {
             self.find.auto_jump = true;
@@ -1109,9 +1125,17 @@ impl App {
         if switched {
             self.find.doc_id = Some(doc_id);
             self.find.doc_rev = rev;
+            self.find.in_selection = false;
+            self.find.scope = None;
             self.find.mark_dirty(true);
         } else if self.find.doc_rev != rev {
             self.find.doc_rev = rev;
+            // The document changed outside the find/replace machinery (typing, undo, ...):
+            // byte ranges captured for a selection scope are no longer trustworthy.
+            if self.find.in_selection {
+                self.find.in_selection = false;
+                self.find.scope = None;
+            }
             self.find.mark_dirty(false);
         }
         if !self.find.dirty {
@@ -1136,9 +1160,15 @@ impl App {
         if f.doc_id != Some(doc_id) {
             f.doc_id = Some(doc_id);
             f.doc_rev = rev;
+            f.in_selection = false;
+            f.scope = None;
             f.mark_dirty(true);
         } else if f.doc_rev != rev {
             f.doc_rev = rev;
+            if f.in_selection {
+                f.in_selection = false;
+                f.scope = None;
+            }
             f.mark_dirty(false);
         }
         if !f.dirty {
@@ -1163,14 +1193,54 @@ impl App {
         if self.find.query.is_empty() || self.find.error.is_some() {
             return;
         }
+        if self.find.matches.is_empty() {
+            self.toast("没有找到匹配项", ToastKind::Info);
+            return;
+        }
         let Some(idx) = self.active else { return };
         let cursor_byte = byte_at_char(&self.docs[idx].text, self.docs[idx].cursor.cursor_char);
-        if let Some((s, e)) = self.find.step(forward, cursor_byte) {
-            self.set_selection_bytes(s, e, false, true);
+        let query = self.find.query.clone();
+        let (range, outcome) = self.find.step_with(forward, cursor_byte, self.find.wrap_around);
+        match range {
+            Some((s, e)) => {
+                self.set_selection_bytes(s, e, false, true);
+                self.find.push_history(&query);
+            }
+            None if outcome == StepOutcome::Blocked => {
+                let msg = if forward { "已到达文件末尾，未找到更多匹配" } else { "已到达文件开头，未找到更多匹配" };
+                self.toast(msg, ToastKind::Info);
+            }
+            None => {}
         }
         if keep_query_focus {
             self.find.focus_query = true;
         }
+    }
+
+    /// Toggle "only in selection" for the find bar, capturing the current selection.
+    pub(crate) fn toggle_find_scope(&mut self, f: &mut FindState) {
+        if f.in_selection {
+            f.in_selection = false;
+            f.scope = None;
+            f.mark_dirty(false);
+            return;
+        }
+        let Some(idx) = self.active else { return };
+        let doc = &self.docs[idx];
+        if !doc.cursor.has_selection() {
+            self.toast("请先在编辑器中选中要查找的范围", ToastKind::Info);
+            return;
+        }
+        let range = doc.cursor.byte_range(&doc.text);
+        if range.start >= range.end {
+            return;
+        }
+        f.in_selection = true;
+        f.scope = Some((range.start, range.end));
+        f.doc_id = Some(doc.id);
+        f.doc_rev = doc.revision;
+        f.auto_jump = false;
+        f.mark_dirty(false);
     }
 
     pub(crate) fn replace_current_with(&mut self, ctx: &Context, f: &mut FindState) {
@@ -1179,7 +1249,9 @@ impl App {
         if s >= e || e > self.docs[idx].text.len() {
             return;
         }
+        let query = f.query.clone();
         let replaced = f.replacement_for(&self.docs[idx].text[s..e]);
+        let delta = replaced.len() as isize - (e - s) as isize;
         {
             let doc = &mut self.docs[idx];
             push_undo_snapshot(ctx, doc);
@@ -1190,11 +1262,15 @@ impl App {
             doc.cursor = info;
             doc.pending_selection = Some(PendingSelection::caret(new_char, true, false));
         }
+        if f.in_selection {
+            shift_scope_end(f, delta, self.docs[idx].text.len());
+        }
         self.store_editor_caret(ctx, idx, self.docs[idx].cursor.cursor_char);
         f.doc_id = Some(self.docs[idx].id);
         f.doc_rev = self.docs[idx].revision;
         f.dirty = true;
         f.auto_jump = true;
+        f.push_history(&query);
         self.sync_find_local(ctx, f);
     }
 
@@ -1203,10 +1279,13 @@ impl App {
         if f.query.is_empty() || f.error.is_some() {
             return;
         }
+        let query = f.query.clone();
+        let old_len = self.docs[idx].text.len();
         let result = f.replace_all_in(&self.docs[idx].text);
         match result {
             Ok((new_text, count)) => {
                 if count > 0 {
+                    let new_len = new_text.len();
                     {
                         let doc = &mut self.docs[idx];
                         push_undo_snapshot(ctx, doc);
@@ -1217,11 +1296,15 @@ impl App {
                         doc.cursor = info;
                         doc.pending_selection = Some(PendingSelection::caret(caret, true, false));
                     }
+                    if f.in_selection {
+                        shift_scope_end(f, new_len as isize - old_len as isize, new_len);
+                    }
                     self.store_editor_caret(ctx, idx, self.docs[idx].cursor.cursor_char);
                     f.doc_id = Some(self.docs[idx].id);
                     f.doc_rev = self.docs[idx].revision;
                     f.dirty = true;
                     f.auto_jump = false;
+                    f.push_history(&query);
                     self.sync_find_local(ctx, f);
                     if !f.matches.is_empty() {
                         // Select the first remaining match for quick review.
@@ -1230,7 +1313,8 @@ impl App {
                             self.set_selection_bytes(s, e, false, true);
                         }
                     }
-                    self.toast(format!("已替换 {count} 处"), ToastKind::Success);
+                    let scope_hint = if f.in_selection { "（选区）" } else { "" };
+                    self.toast(format!("已替换 {count} 处{scope_hint}"), ToastKind::Success);
                 } else {
                     self.toast("没有可替换的匹配项", ToastKind::Info);
                 }
@@ -1503,29 +1587,85 @@ impl App {
             self.modal = Modal::None;
             return;
         };
-        let cleaned: String = input.trim().chars().filter(|c| c.is_ascii_digit()).collect();
-        let line_count = self.docs[idx].line_count();
-        let parsed = cleaned.parse::<usize>().ok().filter(|n| *n >= 1 && *n <= line_count);
-        let Some(line) = parsed else {
-            self.modal = Modal::GoToLine {
-                input: input.to_owned(),
-                error: Some(format!("请输入 1 到 {line_count} 之间的行号")),
-                focus: true,
-            };
-            return;
+        let current_line0 = self.docs[idx].cursor.line.saturating_sub(1);
+        let position = match goto::resolve(&self.docs[idx].text, current_line0, input) {
+            Ok(pos) => pos,
+            Err(message) => {
+                self.modal = Modal::GoToLine {
+                    input: input.to_owned(),
+                    error: Some(message),
+                    focus: true,
+                };
+                return;
+            }
         };
-        let (caret, _) = {
-            let text = &self.docs[idx].text;
-            let range = line_char_range(text, line - 1);
-            let bytes = byte_at_char(text, range.start)..byte_at_char(text, range.end);
-            let line_str = &text[bytes];
-            let indent = line_str.chars().take_while(|c| *c == ' ' || *c == '\t').count();
-            (range.start + indent.min(range.end.saturating_sub(range.start)), line)
-        };
+        let caret = position.caret;
         self.modal = Modal::None;
+        self.docs[idx].cursor = cursor_info(&self.docs[idx].text, caret, caret);
         self.docs[idx].pending_selection = Some(PendingSelection { primary: caret, secondary: caret, scroll: true, focus: true });
         self.docs[idx].pending_scroll = Some(caret);
         self.focus_editor = true;
+    }
+
+    // ------------------------------------------------------------ find in files
+
+    pub(crate) fn open_find_in_files(&mut self, ctx: &Context) {
+        self.open_menu = None;
+        let selected = self.active_doc().and_then(|doc| {
+            if doc.cursor.has_selection() {
+                let range = doc.cursor.byte_range(&doc.text);
+                doc.text.get(range).map(|s| s.to_owned())
+            } else {
+                None
+            }
+        });
+        let default_folder = self
+            .workspace
+            .root
+            .clone()
+            .or_else(|| {
+                self.active_doc()
+                    .and_then(|d| d.path.as_ref().and_then(|p| p.parent().map(|p| p.to_path_buf())))
+            })
+            .or_else(|| std::env::current_dir().ok());
+        let st = &mut self.find_in_files;
+        if st.query.is_empty() {
+            if let Some(sel) = selected {
+                let sel = sel.trim_matches(|c| c == '\n' || c == '\r');
+                if !sel.is_empty() && !sel.contains('\n') && sel.chars().count() <= 120 {
+                    st.query = sel.to_owned();
+                }
+            }
+        }
+        if st.folder.as_ref().map(|p| !p.is_dir()).unwrap_or(true) {
+            st.folder = default_folder;
+        }
+        st.error = None;
+        st.focus_query = true;
+        self.modal = Modal::FindInFiles;
+        let _ = ctx;
+    }
+
+    pub(crate) fn open_find_in_files_result(&mut self, ctx: &Context, path: &Path, line: usize, col0: usize, len: usize) {
+        self.modal = Modal::None;
+        let line = line.max(1);
+        if let Some(idx) = self.open_path_internal(path, Some((line, col0 + 1)), true, false) {
+            let (caret, end) = {
+                let doc = &self.docs[idx];
+                let caret = char_at_line_col(&doc.text, line, col0 + 1);
+                let end = (caret + len).min(doc.char_count());
+                (caret, end)
+            };
+            self.docs[idx].pending_selection = Some(PendingSelection { primary: end, secondary: caret, scroll: true, focus: true });
+            self.docs[idx].pending_scroll = Some(caret);
+            self.docs[idx].cursor = cursor_info(&self.docs[idx].text, end, caret);
+            self.active = Some(idx);
+            self.focus_editor = true;
+            if self.find.open {
+                self.find.mark_dirty(true);
+            }
+        }
+        let _ = ctx;
     }
 
     // ------------------------------------------------------------- modal acts
@@ -1621,6 +1761,7 @@ impl App {
             Cmd::FindNext => self.find_step(true, false),
             Cmd::FindPrev => self.find_step(false, false),
             Cmd::CloseFind => self.close_find(),
+            Cmd::FindInFiles => self.open_find_in_files(ctx),
             Cmd::GoToLine => {
                 if let Some(doc) = self.active_doc() {
                     let _ = doc;
@@ -1756,6 +1897,8 @@ impl App {
             chosen = Some(Cmd::DuplicateLine);
         } else if can_edit && ctx.input_mut(|i| i.consume_key(cmd, Key::Slash)) {
             chosen = Some(Cmd::ToggleComment);
+        } else if ctx.input_mut(|i| i.consume_key(cmd | shift, Key::F)) {
+            chosen = Some(Cmd::FindInFiles);
         } else if ctx.input_mut(|i| i.consume_key(cmd | alt, Key::F)) || ctx.input_mut(|i| i.consume_key(cmd, Key::H)) {
             if self.active.is_some() {
                 chosen = Some(Cmd::Replace);
@@ -1829,6 +1972,7 @@ impl App {
     }
 
     pub fn persist_all(&mut self) {
+        self.settings.find_history = self.find.history.clone();
         self.settings.sidebar_expanded = self.workspace.expanded.iter().cloned().collect();
         self.settings.sidebar_tab = match self.sidebar_tab {
             SidebarTab::Explorer => "explorer".to_owned(),
@@ -1865,6 +2009,12 @@ fn comment_token(lang_id: &str) -> Option<(&'static str, bool)> {
         "makefile" | "diff" | "plain" | "markdown" | "json" | "html" | "css" | "xml" => return None,
         _ => ("//", true),
     })
+}
+
+fn shift_scope_end(f: &mut FindState, delta: isize, text_len: usize) {
+    if let Some((_, end)) = f.scope.as_mut() {
+        *end = (*end as isize + delta).clamp(0, text_len as isize) as usize;
+    }
 }
 
 pub fn friendly_io_error(err: &std::io::Error) -> String {

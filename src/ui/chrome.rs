@@ -2,12 +2,13 @@
 
 use eframe::egui::scroll_area::ScrollBarVisibility;
 use eframe::egui::{
-    self, pos2, vec2, Align, Align2, CentralPanel, Color32, CornerRadius, Frame, Id, Layout, Panel,
-    Rangef, Rect, Response, ScrollArea, Sense, Stroke, Ui, UiBuilder,
+    self, pos2, vec2, Align, Align2, CentralPanel, Color32, CornerRadius, Frame, Id, Key, Layout,
+    Modifiers, Panel, Rangef, Rect, Response, ScrollArea, Sense, Stroke, Ui, UiBuilder,
 };
 
-use crate::app::{App, MenuKind, OpenMenu, APP_NAME, APP_VERSION};
+use crate::app::{App, MenuKind, OpenMenu, ToastKind, APP_NAME, APP_VERSION};
 use crate::document::{byte_at_char, indent_label};
+use crate::find::StepOutcome;
 use crate::icons::{draw_badge, draw_icon, draw_logo, Icon};
 use crate::settings::pretty_path;
 use crate::theme::{font_medium, font_regular, font_semibold, Palette};
@@ -20,6 +21,10 @@ pub(crate) fn app_ui(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     app.now = ctx.input(|i| i.time);
     app.frame_count += 1;
+    app.find_in_files.poll();
+    if app.find_in_files.running {
+        ctx.request_repaint();
+    }
 
     app.handle_dropped_files(&ctx);
     app.handle_close_request(&ctx);
@@ -243,6 +248,9 @@ impl App {
         }
         if toolbar_button(&mut left, Icon::Replace, "替换 (⌥⌘F)", self.find.open && self.find.replace_mode, has_doc, pal).clicked() {
             clicked = Some(Cmd::Replace);
+        }
+        if toolbar_button(&mut left, Icon::FindInFiles, "在文件中查找 (⇧⌘F)", false, true, pal).clicked() {
+            clicked = Some(Cmd::FindInFiles);
         }
         toolbar_separator(&mut left, pal);
         if toolbar_button(&mut left, Icon::Sidebar, "切换侧边栏 (⌘B)", self.settings.show_sidebar, true, pal).clicked() {
@@ -618,7 +626,7 @@ impl App {
     pub(crate) fn find_bar(&mut self, ui: &mut Ui, pal: &Palette) {
         let ctx = ui.ctx().clone();
         let mut f = std::mem::take(&mut self.find);
-        let bar_h = if f.replace_mode { 82.0 } else { 44.0 };
+        let bar_h = if f.replace_mode { 114.0 } else { 80.0 };
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), bar_h), Sense::hover());
         let bg = crate::icons::mix(pal.editor_bg, pal.toolbar_bg, 0.55);
         ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
@@ -629,12 +637,30 @@ impl App {
         );
 
         let row_h = 30.0;
-        let input_w = 330.0_f32.min((rect.width() - 330.0).max(180.0));
+        let query_id = Id::unique("rn_find_query");
+        let replace_id = Id::unique("rn_find_replace");
+        let input_w = (rect.width() - 32.0 - 338.0).clamp(160.0, 560.0);
         let mut close_bar = false;
         let mut action_next: Option<bool> = None; // Some(true) next, Some(false) prev
 
-        // ---------- Row 1: query + toggles + count + controls
-        let row1 = Rect::from_min_size(pos2(rect.left() + 16.0, rect.top() + 7.0), vec2(rect.width() - 32.0, row_h));
+        // Up / Down inside the query field cycles through recent queries.
+        if f.query_focused && !f.history.is_empty() {
+            let (up, down) = ctx.input_mut(|i| {
+                (
+                    i.consume_key(Modifiers::NONE, Key::ArrowUp),
+                    i.consume_key(Modifiers::NONE, Key::ArrowDown),
+                )
+            });
+            if up && f.history_step(true) {
+                f.mark_dirty(true);
+            }
+            if down && f.history_step(false) {
+                f.mark_dirty(true);
+            }
+        }
+
+        // ---------- Row 1: query + count + navigation
+        let row1 = Rect::from_min_size(pos2(rect.left() + 16.0, rect.top() + 8.0), vec2(rect.width() - 32.0, row_h));
         let mut rui = ui.new_child(UiBuilder::new().max_rect(row1).layout(Layout::left_to_right(Align::Center)));
         rui.spacing_mut().item_spacing = vec2(8.0, 0.0);
         let (icon_rect, _) = rui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
@@ -643,28 +669,14 @@ impl App {
 
         let want_query_focus = f.focus_query;
         f.focus_query = false;
-        let qres = styled_input(&mut rui, Id::unique("rn_find_query"), &mut f.query, "查找…", input_w, row_h, 13.0, pal, want_query_focus);
+        let qres = styled_input(&mut rui, query_id, &mut f.query, "查找…", input_w, row_h, 13.0, pal, want_query_focus);
+        f.query_focused = ui.memory(|m| m.has_focus(query_id));
         if qres.changed {
+            f.reset_history_nav();
             f.mark_dirty(true);
         }
         let enter_next = qres.enter && !qres.shift_enter;
         let enter_prev = qres.enter && qres.shift_enter;
-
-        let case_clicked = chip_button(&mut rui, "find_case", "Aa", f.match_case, "区分大小写", true, pal).clicked();
-        if case_clicked {
-            f.match_case = !f.match_case;
-            f.mark_dirty(true);
-        }
-        let word_clicked = chip_button(&mut rui, "find_word", "W", f.whole_word, "全词匹配", true, pal).clicked();
-        if word_clicked {
-            f.whole_word = !f.whole_word;
-            f.mark_dirty(true);
-        }
-        let regex_clicked = chip_button(&mut rui, "find_regex", ".*", f.use_regex, "正则表达式", true, pal).clicked();
-        if regex_clicked {
-            f.use_regex = !f.use_regex;
-            f.mark_dirty(true);
-        }
 
         // Recompute before painting the count pill.
         self.sync_find_local(&ctx, &mut f);
@@ -672,15 +684,13 @@ impl App {
         let count_text = f.count_label();
         let count_color = if f.error.is_some() {
             pal.danger
-        } else if f.query.is_empty() {
-            pal.faint
-        } else if f.matches.is_empty() {
+        } else if f.query.is_empty() || f.matches.is_empty() {
             pal.faint
         } else {
             pal.muted
         };
-        let (count_rect, count_resp) = rui.allocate_exact_size(vec2(96.0, 28.0), Sense::hover());
-        let count_shown = truncate_with_ellipsis(&rui, &count_text, font_medium(11.8), 92.0);
+        let (count_rect, count_resp) = rui.allocate_exact_size(vec2(104.0, 28.0), Sense::hover());
+        let count_shown = truncate_with_ellipsis(&rui, &count_text, font_medium(11.8), 100.0);
         rui.painter().text(count_rect.center() + vec2(0.0, 0.3), Align2::CENTER_CENTER, count_shown, font_medium(11.8), count_color);
         let count_resp = if let Some(err) = &f.error { count_resp.on_hover_text(err.clone()) } else { count_resp };
         let _ = count_resp;
@@ -696,9 +706,9 @@ impl App {
             close_bar = true;
         }
 
-        // ---------- Row 2: replacement
+        // ---------- Row 2: replacement (replace mode only)
         if f.replace_mode {
-            let row2 = Rect::from_min_size(pos2(rect.left() + 16.0, rect.top() + 45.0), vec2(rect.width() - 32.0, row_h));
+            let row2 = Rect::from_min_size(pos2(rect.left() + 16.0, rect.top() + 44.0), vec2(rect.width() - 32.0, row_h));
             let mut rui2 = ui.new_child(UiBuilder::new().max_rect(row2).layout(Layout::left_to_right(Align::Center)));
             rui2.spacing_mut().item_spacing = vec2(8.0, 0.0);
             let (icon_rect, _) = rui2.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
@@ -706,19 +716,20 @@ impl App {
             rui2.add_space(2.0);
             let want_replace_focus = f.focus_replace;
             f.focus_replace = false;
-            let rres = styled_input(&mut rui2, Id::unique("rn_find_replace"), &mut f.replacement, "替换为…", input_w, row_h, 13.0, pal, want_replace_focus);
+            let rres = styled_input(&mut rui2, replace_id, &mut f.replacement, "替换为…", input_w, row_h, 13.0, pal, want_replace_focus);
             let can_replace = !f.query.is_empty() && f.error.is_none() && !f.matches.is_empty();
             let replace_clicked = text_button_sized(&mut rui2, "替换", 62.0, ButtonKind::Secondary, can_replace, pal).clicked();
-            let replace_all_clicked = text_button_sized(&mut rui2, "全部替换", 84.0, ButtonKind::Secondary, can_replace, pal).clicked();
+            let replace_all_clicked = text_button_sized(&mut rui2, "全部替换", 86.0, ButtonKind::Secondary, can_replace, pal).clicked();
             let hint_x = rui2.cursor().min.x + 6.0;
             if can_replace {
-                rui2.painter().text(
-                    pos2(hint_x, row2.center().y + 0.3),
-                    Align2::LEFT_CENTER,
-                    "回车替换当前 · ⌘↵ 替换全部 · 支持 $1 捕获组",
-                    font_regular(11.3),
-                    pal.faint,
-                );
+                let hint = if f.use_regex {
+                    "回车替换 · ⌘回车全部替换 · 支持 $1 捕获组"
+                } else if f.escape_mode {
+                    "回车替换 · ⌘回车全部替换 · 支持 \\n \\t 等转义"
+                } else {
+                    "回车替换 · ⌘回车全部替换"
+                };
+                rui2.painter().text(pos2(hint_x, row2.center().y + 0.3), Align2::LEFT_CENTER, hint, font_regular(11.3), pal.faint);
             }
             let do_replace = replace_clicked || (rres.enter && !rres.command_enter);
             let do_replace_all = replace_all_clicked || (rres.enter && rres.command_enter);
@@ -737,23 +748,82 @@ impl App {
             }
         }
 
+        // ---------- Options row: matching modes, scope, case and wrap
+        let opts_y = if f.replace_mode { rect.top() + 80.0 } else { rect.top() + 44.0 };
+        let opts_rect = Rect::from_min_size(pos2(rect.left() + 16.0, opts_y), vec2(rect.width() - 32.0, 28.0));
+        let mut oui = ui.new_child(UiBuilder::new().max_rect(opts_rect).layout(Layout::left_to_right(Align::Center)));
+        oui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+        if chip_button(&mut oui, "find_case", "Aa", f.match_case, "区分大小写", true, pal).clicked() {
+            f.match_case = !f.match_case;
+            f.mark_dirty(true);
+        }
+        if chip_button(&mut oui, "find_word", "W", f.whole_word, "全词匹配", true, pal).clicked() {
+            f.whole_word = !f.whole_word;
+            f.mark_dirty(true);
+        }
+        if chip_button(&mut oui, "find_regex", ".*", f.use_regex, "正则表达式（$1 捕获组）", true, pal).clicked() {
+            f.use_regex = !f.use_regex;
+            if f.use_regex {
+                f.escape_mode = false;
+            }
+            f.mark_dirty(true);
+        }
+        if chip_button(&mut oui, "find_escape", "\\n", f.escape_mode, "扩展转义：\\n \\t \\r \\0 \\\\ \\xHH \\uXXXX", true, pal).clicked() {
+            f.escape_mode = !f.escape_mode;
+            if f.escape_mode {
+                f.use_regex = false;
+            }
+            f.mark_dirty(true);
+        }
+        if chip_button(&mut oui, "find_scope", "选区", f.in_selection, "仅在当前选区内查找/替换（先选中文本再开启）", true, pal).clicked() {
+            self.toggle_find_scope(&mut f);
+        }
+        if chip_button(&mut oui, "find_preserve", "保持大小写", f.preserve_case, "替换时保持匹配文本的大小写形式", true, pal).clicked() {
+            f.preserve_case = !f.preserve_case;
+        }
+        if chip_button(&mut oui, "find_wrap", "循环", f.wrap_around, "到文件末尾/开头后回绕继续查找", true, pal).clicked() {
+            f.wrap_around = !f.wrap_around;
+        }
+        let hint_x = oui.cursor().min.x + 4.0;
+        let hint_avail = opts_rect.right() - hint_x - 2.0;
+        if hint_avail > 70.0 {
+            let hint = truncate_with_ellipsis(ui, "↑↓ 查找历史 · 回车下一个 · ⇧回车上一个", font_regular(11.0), hint_avail);
+            oui.painter().with_clip_rect(opts_rect).text(
+                pos2(hint_x, opts_rect.center().y + 0.4),
+                Align2::LEFT_CENTER,
+                hint,
+                font_regular(11.0),
+                pal.faint,
+            );
+        }
+
         // ---------- Navigation triggered by Enter or buttons
         if enter_next || enter_prev {
             action_next = Some(enter_next);
             f.focus_query = true;
+            f.query_focused = true;
         }
         if let Some(forward) = action_next {
-            // Ensure matches exist for a fresh query before stepping.
             self.sync_find_local(&ctx, &mut f);
-            if !f.matches.is_empty() && f.error.is_none() {
-                let cursor_byte = self.active_doc().map(|d| byte_at_char(&d.text, d.cursor.cursor_char)).unwrap_or(0);
-                // If current is already selected by auto-jump, stepping forward advances from it.
-                if let Some((s, e)) = f.step(forward, cursor_byte) {
-                    // Check whether the editor currently has this exact selection (auto-jump just selected it).
-                    // For Enter, the first press after typing should advance; find bar auto-jump already selected index 0,
-                    // so step() moves to index 1. That matches editor behaviour closely enough for repeated searches.
-                    self.set_selection_bytes(s, e, false, true);
-                    let _ = (s, e);
+            if !f.query.is_empty() && f.error.is_none() {
+                let query = f.query.clone();
+                if f.matches.is_empty() {
+                    f.push_history(&query);
+                } else {
+                    let cursor_byte = self.active_doc().map(|d| byte_at_char(&d.text, d.cursor.cursor_char)).unwrap_or(0);
+                    let (range, outcome) = f.step_with(forward, cursor_byte, f.wrap_around);
+                    match range {
+                        Some((s, e)) => {
+                            self.set_selection_bytes(s, e, false, true);
+                            f.push_history(&query);
+                        }
+                        None if outcome == StepOutcome::Blocked => {
+                            let msg = if forward { "已到达文件末尾，未找到更多匹配" } else { "已到达文件开头，未找到更多匹配" };
+                            self.toast(msg, ToastKind::Info);
+                            f.push_history(&query);
+                        }
+                        None => {}
+                    }
                 }
             }
         }
@@ -766,6 +836,7 @@ impl App {
         }
         self.find = f;
     }
+
 }
 
 fn blend_color(a: Color32, b: Color32, t: f32) -> Color32 {

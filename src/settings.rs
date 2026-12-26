@@ -25,6 +25,8 @@ pub struct Settings {
     pub default_line_ending: LineEnding,
     pub restore_session: bool,
     pub sidebar_expanded: Vec<String>,
+    /// Recent find queries (newest first), shared by the find bar.
+    pub find_history: Vec<String>,
 }
 
 impl Default for Settings {
@@ -42,6 +44,7 @@ impl Default for Settings {
             default_line_ending: if cfg!(windows) { LineEnding::CrLf } else { LineEnding::Lf },
             restore_session: true,
             sidebar_expanded: Vec::new(),
+            find_history: Vec::new(),
         }
     }
 }
@@ -54,6 +57,8 @@ impl Settings {
             self.theme = ThemeId::Ocean.id().to_owned();
         }
         self.recent.truncate(MAX_RECENT);
+        self.find_history.retain(|q| !q.is_empty());
+        self.find_history.truncate(crate::find::MAX_HISTORY);
         if self.sidebar_tab != "open" {
             self.sidebar_tab = "explorer".to_owned();
         }
